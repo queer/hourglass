@@ -9,7 +9,18 @@ defmodule Hourglass.Client do
   alias Hourglass.Error
   alias Hourglass.Runtime
   alias Hourglass.WorkflowHandle
+  alias Temporal.Api.Common.V1.Payload
+  alias Temporal.Api.Common.V1.Payloads
+  alias Temporal.Api.Common.V1.WorkflowType
+  alias Temporal.Api.Schedule.V1.Schedule
+  alias Temporal.Api.Schedule.V1.ScheduleAction
+  alias Temporal.Api.Schedule.V1.SchedulePolicies
+  alias Temporal.Api.Schedule.V1.ScheduleSpec
+  alias Temporal.Api.Taskqueue.V1.TaskQueue
+  alias Temporal.Api.Workflow.V1.NewWorkflowExecutionInfo
+  alias Temporal.Api.Workflowservice.V1.CreateScheduleRequest
   alias Temporal.Api.Workflowservice.V1.DescribeNamespaceResponse
+  alias Temporal.Api.Workflowservice.V1.DescribeScheduleResponse
   alias Temporal.Api.Workflowservice.V1.GetWorkflowExecutionHistoryResponse
   alias Temporal.Api.Workflowservice.V1.ListNamespacesResponse
   alias Temporal.Api.Workflowservice.V1.StartWorkflowExecutionResponse
@@ -246,6 +257,162 @@ defmodule Hourglass.Client do
   defp namespace_state(:NAMESPACE_STATE_DEPRECATED), do: :deprecated
   defp namespace_state(:NAMESPACE_STATE_DELETED), do: :deleted
   defp namespace_state(_unspecified), do: :unspecified
+
+  @overlap_policies %{
+    skip: :SCHEDULE_OVERLAP_POLICY_SKIP,
+    buffer_one: :SCHEDULE_OVERLAP_POLICY_BUFFER_ONE,
+    buffer_all: :SCHEDULE_OVERLAP_POLICY_BUFFER_ALL,
+    cancel_other: :SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER,
+    terminate_other: :SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER,
+    allow_all: :SCHEDULE_OVERLAP_POLICY_ALLOW_ALL
+  }
+
+  @typedoc """
+  What a scheduled start does while the workflow the schedule last started is
+  still open.
+  """
+  @type overlap ::
+          :skip | :buffer_one | :buffer_all | :cancel_other | :terminate_other | :allow_all
+
+  @typedoc """
+  A schedule as Temporal describes it: the workflow it starts, the id and
+  queue each start takes, its overlap policy, and whether it is paused.
+  """
+  @type schedule :: %{
+          schedule_id: String.t(),
+          workflow_type: String.t(),
+          workflow_id: String.t(),
+          task_queue: String.t(),
+          overlap: overlap() | :unspecified,
+          paused: boolean()
+        }
+
+  @doc """
+  Creates the schedule `schedule_id`, in the client's namespace, starting
+  `workflow_module` with `input` at the times its cron strings name. Options:
+
+    * `:cron` — a cron string, or a list of them (`"@hourly"`, `"0 * * * *"`).
+      Required.
+    * `:task_queue` — the queue the started workflows run on. Default:
+      `"default"`.
+    * `:workflow_id` — the id each started workflow takes; Temporal appends
+      the start time. Default: `schedule_id`.
+    * `:overlap` — what a start does while the previous one is still open
+      (`t:overlap/0`). Default: `:skip`.
+
+  The input goes through the workflow's input type as `Hourglass.start/3`'s
+  does. A schedule that exists already is an error with reason
+  `:schedule_exists`.
+  """
+  @spec create_schedule(t(), String.t(), module(), term(), keyword()) :: :ok | {:error, Error.t()}
+  def create_schedule(client, schedule_id, workflow_module, input, opts) do
+    request = build_schedule_request(schedule_id, workflow_module, input, opts)
+
+    case Bridge.client_create_schedule(client, Protobuf.encode(request)) do
+      :ok -> :ok
+      {:error, %Bridge.Error{} = err} -> {:error, classify(err)}
+    end
+  end
+
+  @doc """
+  Makes the schedule `schedule_id` exist: creates it as `create_schedule/5`
+  does, unless one by that id exists already, which is left exactly as it is.
+  """
+  @spec ensure_schedule(t(), String.t(), module(), term(), keyword()) :: :ok | {:error, Error.t()}
+  def ensure_schedule(client, schedule_id, workflow_module, input, opts) do
+    case create_schedule(client, schedule_id, workflow_module, input, opts) do
+      {:error, %Error{reason: :schedule_exists}} -> :ok
+      created -> created
+    end
+  end
+
+  @doc """
+  The schedule `schedule_id`. One Temporal does not know is an error with
+  reason `:not_found`.
+  """
+  @spec describe_schedule(t(), String.t()) :: {:ok, schedule()} | {:error, Error.t()}
+  def describe_schedule(client, schedule_id) do
+    case Bridge.client_describe_schedule(client, schedule_id) do
+      {:ok, bytes} -> {:ok, schedule(schedule_id, DescribeScheduleResponse.decode(bytes))}
+      {:error, %Bridge.Error{} = err} -> {:error, classify(err)}
+    end
+  end
+
+  @doc """
+  Deletes the schedule `schedule_id`; the workflows it started run on. One
+  Temporal does not know is an error with reason `:not_found`.
+  """
+  @spec delete_schedule(t(), String.t()) :: :ok | {:error, Error.t()}
+  def delete_schedule(client, schedule_id) do
+    case Bridge.client_delete_schedule(client, schedule_id) do
+      :ok -> :ok
+      {:error, %Bridge.Error{} = err} -> {:error, classify(err)}
+    end
+  end
+
+  @doc false
+  @spec build_schedule_request(String.t(), module(), term(), keyword()) ::
+          CreateScheduleRequest.t()
+  def build_schedule_request(schedule_id, workflow_module, input, opts) do
+    cron = Keyword.fetch!(opts, :cron)
+    overlap = Keyword.get(opts, :overlap, :skip)
+
+    policy =
+      Map.get(@overlap_policies, overlap) ||
+        raise ArgumentError,
+              "invalid :overlap #{inspect(overlap)}; expected one of #{inspect(Map.keys(@overlap_policies))}"
+
+    %CreateScheduleRequest{
+      schedule_id: schedule_id,
+      request_id: UUIDv7.generate(),
+      schedule: %Schedule{
+        spec: %ScheduleSpec{cron_string: List.wrap(cron)},
+        action: %ScheduleAction{
+          action:
+            {:start_workflow,
+             %NewWorkflowExecutionInfo{
+               workflow_id: Keyword.get(opts, :workflow_id, schedule_id),
+               workflow_type: %WorkflowType{name: Atom.to_string(workflow_module)},
+               task_queue: %TaskQueue{name: Keyword.get(opts, :task_queue, "default")},
+               input: %Payloads{payloads: [json_payload(workflow_input!(workflow_module, input))]}
+             }}
+        },
+        policies: %SchedulePolicies{overlap_policy: policy}
+      }
+    }
+  end
+
+  defp workflow_input!(workflow_module, input) do
+    input_type = workflow_module.__workflow_input_type__()
+    raw = if is_struct(input), do: Hourglass.Codec.dump(input_type, input), else: input
+
+    case Hourglass.Codec.cast(input_type, raw) do
+      {:ok, validated} -> Hourglass.Codec.dump(input_type, validated)
+      {:error, reason} -> raise ArgumentError, "invalid schedule input: #{inspect(reason)}"
+    end
+  end
+
+  defp json_payload(value),
+    do: %Payload{metadata: %{"encoding" => "json/plain"}, data: Jason.encode!(value)}
+
+  defp schedule(schedule_id, %DescribeScheduleResponse{schedule: schedule}) do
+    {:start_workflow, start} = schedule.action.action
+
+    %{
+      schedule_id: schedule_id,
+      workflow_type: start.workflow_type.name,
+      workflow_id: start.workflow_id,
+      task_queue: start.task_queue.name,
+      overlap: overlap(schedule.policies.overlap_policy),
+      paused: schedule.state != nil and schedule.state.paused
+    }
+  end
+
+  defp overlap(policy) do
+    Enum.find_value(@overlap_policies, :unspecified, fn {name, value} ->
+      value == policy && name
+    end)
+  end
 
   @spec health(t()) :: :ok | {:error, Error.t()}
   def health(_client) do

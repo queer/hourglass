@@ -17,9 +17,10 @@ defmodule Hourglass.Workflow.Info do
   """
 
   @enforce_keys [:run_id, :task_queue]
-  defstruct [:run_id, :task_queue]
+  defstruct [:workflow_id, :run_id, :task_queue]
 
   @type t :: %__MODULE__{
+          workflow_id: String.t() | nil,
           run_id: String.t() | nil,
           task_queue: String.t()
         }

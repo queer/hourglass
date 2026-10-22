@@ -132,6 +132,18 @@ defmodule Hourglass.Bridge do
   def client_update_namespace_data(_client, _namespace, _data),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec client_create_schedule(reference(), binary()) ::
+          :ok | {:error, Hourglass.Bridge.Error.t()}
+  def client_create_schedule(_client, _request_bin), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec client_describe_schedule(reference(), String.t()) ::
+          {:ok, binary()} | {:error, Hourglass.Bridge.Error.t()}
+  def client_describe_schedule(_client, _schedule_id), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec client_delete_schedule(reference(), String.t()) ::
+          :ok | {:error, Hourglass.Bridge.Error.t()}
+  def client_delete_schedule(_client, _schedule_id), do: :erlang.nif_error(:nif_not_loaded)
+
   @spec client_delete_namespace(reference(), String.t()) ::
           {:ok, String.t()} | {:error, Hourglass.Bridge.Error.t()}
   def client_delete_namespace(_client, _namespace), do: :erlang.nif_error(:nif_not_loaded)

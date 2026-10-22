@@ -11,7 +11,8 @@ defmodule Hourglass.Error do
     * `:already_started` — a workflow with that id is already running
       (or, as its reuse policy says, may not be started again).
     * `:namespace_exists` — the namespace a register names exists already.
-    * `:not_found` — the workflow, or the namespace, is unknown to
+    * `:schedule_exists` — the schedule a create names exists already.
+    * `:not_found` — the workflow, the namespace or the schedule is unknown to
       Temporal (or a workflow has closed, for a call that needs it open).
     * `:namespace_unavailable`, `:timeout`, `:canceled` — as named.
     * `:rpc_error` — any other failure; `detail` says what.
@@ -26,6 +27,7 @@ defmodule Hourglass.Error do
           | :namespace_unavailable
           | :already_started
           | :namespace_exists
+          | :schedule_exists
           | :not_found
           | :timeout
           | :canceled
@@ -65,6 +67,12 @@ defmodule Hourglass.Error do
 
   def from_bridge_error(%Bridge.Error{kind: :namespace_exists, detail: d}),
     do: new(:namespace_exists, d)
+
+  def from_bridge_error(%Bridge.Error{kind: :schedule_not_found, detail: d}),
+    do: new(:not_found, d)
+
+  def from_bridge_error(%Bridge.Error{kind: :schedule_exists, detail: d}),
+    do: new(:schedule_exists, d)
 
   def from_bridge_error(%Bridge.Error{} = err), do: new(:rpc_error, err)
 end

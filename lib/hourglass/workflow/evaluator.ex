@@ -152,7 +152,7 @@ defmodule Hourglass.Workflow.Evaluator do
         _arguments -> nil
       end
 
-    do_ingest(rest, %{state | input: input}, status)
+    do_ingest(rest, %{state | input: input, workflow_id: init.workflow_id}, status)
   end
 
   defp do_ingest([%{variant: {:resolve_activity, resolve}} | rest], state, status) do

@@ -1,7 +1,8 @@
 defmodule Hourglass.Workflow.InfoTest do
   @moduledoc """
   Tests `Hourglass.Workflow.info/0`: the workflow-side primitive
-  that surfaces per-activation context (run id + task queue) to a
+  that surfaces per-activation context (workflow id, run id + task
+  queue) to a
   workflow body. Mirrors `Hourglass.Activity.InfoTest`.
 
   Unlike the activity-side, where context is populated by
@@ -45,6 +46,21 @@ defmodule Hourglass.Workflow.InfoTest do
         assert Workflow.info() == %Info{
                  run_id: "run-synthetic",
                  task_queue: "tq-synthetic"
+               }
+      after
+        CommandAccumulator.unmark_evaluator()
+      end
+    end
+
+    test "info/0 surfaces State.workflow_id, which the evaluator sets from initialize_workflow" do
+      state = %{State.new("run-wf-id", "tq") | workflow_id: "wf-synthetic"}
+      CommandAccumulator.mark_evaluator_active(state)
+
+      try do
+        assert Workflow.info() == %Info{
+                 workflow_id: "wf-synthetic",
+                 run_id: "run-wf-id",
+                 task_queue: "tq"
                }
       after
         CommandAccumulator.unmark_evaluator()

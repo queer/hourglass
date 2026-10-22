@@ -87,6 +87,7 @@ defmodule Hourglass.Workflow.State do
 
   @type t :: %__MODULE__{
           run_id: String.t() | nil,
+          workflow_id: String.t() | nil,
           task_queue: String.t(),
           input: term(),
           workflow_module: module() | nil,
@@ -106,6 +107,7 @@ defmodule Hourglass.Workflow.State do
         }
 
   defstruct run_id: nil,
+            workflow_id: nil,
             task_queue: "",
             input: nil,
             workflow_module: nil,

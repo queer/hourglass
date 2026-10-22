@@ -13,7 +13,8 @@ use temporalio_common::protos::temporal::api::{
     namespace::v1::UpdateNamespaceInfo,
     operatorservice::v1::DeleteNamespaceRequest,
     workflowservice::v1::{
-        DescribeNamespaceRequest, DescribeWorkflowExecutionRequest,
+        CreateScheduleRequest, DeleteScheduleRequest, DescribeNamespaceRequest,
+        DescribeScheduleRequest, DescribeWorkflowExecutionRequest,
         GetWorkflowExecutionHistoryRequest, ListNamespacesRequest, ListWorkflowExecutionsRequest,
         RegisterNamespaceRequest, RequestCancelWorkflowExecutionRequest,
         SignalWorkflowExecutionRequest, StartWorkflowExecutionRequest,
@@ -480,6 +481,89 @@ pub fn client_terminate_workflow(
             .terminate_workflow_execution(Request::new(req))
             .await
             .map_err(|e| BridgeError::TonicError(e.to_string()))
+    }) {
+        Ok(_) => OkOrError::Ok,
+        Err(e) => OkOrError::Err(e.to_elixir(env)),
+    }
+}
+
+// Creates the schedule a CreateScheduleRequest describes, in the client's
+// namespace when the request names none. One that exists already is an
+// error of kind :schedule_exists.
+#[rustler::nif(schedule = "DirtyIo")]
+pub fn client_create_schedule(
+    env: rustler::Env,
+    client: ResourceArc<ClientResource>,
+    request_bin: Binary,
+) -> OkOrError {
+    let mut req = match CreateScheduleRequest::decode(request_bin.as_slice()) {
+        Ok(req) => req,
+        Err(e) => return OkOrError::Err(BridgeError::InvalidProto(e.to_string()).to_elixir(env)),
+    };
+
+    if req.namespace.is_empty() {
+        req.namespace = client.client.options().namespace.clone();
+    }
+
+    match client.runtime.tokio_handle.block_on(async {
+        let mut wf_svc = client.client.connection().workflow_service();
+        wf_svc
+            .create_schedule(Request::new(req))
+            .await
+            .map_err(BridgeError::from_schedule_call)
+    }) {
+        Ok(_) => OkOrError::Ok,
+        Err(e) => OkOrError::Err(e.to_elixir(env)),
+    }
+}
+
+// The schedule `schedule_id` as a DescribeScheduleResponse, encoded.
+#[rustler::nif(schedule = "DirtyIo")]
+pub fn client_describe_schedule<'a>(
+    env: rustler::Env<'a>,
+    client: ResourceArc<ClientResource>,
+    schedule_id: String,
+) -> Result<Binary<'a>, ElixirBridgeError> {
+    let req = DescribeScheduleRequest {
+        namespace: client.client.options().namespace.clone(),
+        schedule_id,
+    };
+
+    let resp = client
+        .runtime
+        .tokio_handle
+        .block_on(async {
+            let mut wf_svc = client.client.connection().workflow_service();
+            wf_svc
+                .describe_schedule(Request::new(req))
+                .await
+                .map_err(BridgeError::from_schedule_call)
+        })
+        .map_err(|e| e.to_elixir(env))?;
+
+    crate::payload::encode_to_binary(env, resp.into_inner().encode_to_vec())
+        .map_err(|e| BridgeError::Unknown(e).to_elixir(env))
+}
+
+// Deletes the schedule `schedule_id`; the workflows it started are left alone.
+#[rustler::nif(schedule = "DirtyIo")]
+pub fn client_delete_schedule(
+    env: rustler::Env,
+    client: ResourceArc<ClientResource>,
+    schedule_id: String,
+) -> OkOrError {
+    let req = DeleteScheduleRequest {
+        namespace: client.client.options().namespace.clone(),
+        schedule_id,
+        ..Default::default()
+    };
+
+    match client.runtime.tokio_handle.block_on(async {
+        let mut wf_svc = client.client.connection().workflow_service();
+        wf_svc
+            .delete_schedule(Request::new(req))
+            .await
+            .map_err(BridgeError::from_schedule_call)
     }) {
         Ok(_) => OkOrError::Ok,
         Err(e) => OkOrError::Err(e.to_elixir(env)),

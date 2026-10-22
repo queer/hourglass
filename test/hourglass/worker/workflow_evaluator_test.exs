@@ -40,6 +40,13 @@ defmodule Hourglass.Worker.WorkflowEvaluatorTest do
     def run(_input), do: {:ok, :done}
   end
 
+  defmodule InfoWorkflow do
+    use Hourglass.Workflow
+
+    @impl Hourglass.Workflow.Behaviour
+    def run(_input), do: info().workflow_id
+  end
+
   defmodule RaisingWorkflow do
     use Hourglass.Workflow
 
@@ -119,6 +126,28 @@ defmodule Hourglass.Worker.WorkflowEvaluatorTest do
              completion.status
 
     assert {:complete_workflow_execution, _cwe} = cmd.variant
+  end
+
+  test "info/0 inside the body carries the workflow_id of initialize_workflow" do
+    test_pid = self()
+    task_queue = "tq-test-info-#{System.unique_integer([:positive])}"
+
+    args = %{
+      run_id: "info-run-1",
+      task_queue: task_queue,
+      activation_bytes: activation_bytes([init_job(nil)], run_id: "info-run-1"),
+      workflow_module_resolver: constant_resolver(InfoWorkflow),
+      complete_fn: send_complete_fn(test_pid)
+    }
+
+    {:ok, _pid} = WorkflowEvaluator.start_link(args)
+    assert_receive {:completion_shipped, ^task_queue, bytes}
+
+    assert {:successful, %Coresdk.WorkflowCompletion.Success{commands: [cmd]}} =
+             WorkflowActivationCompletion.decode(bytes).status
+
+    assert {:complete_workflow_execution, %{result: %{data: data}}} = cmd.variant
+    assert Jason.decode!(data) == "wf-1"
   end
 
   # ---------------------------------------------------------------------------

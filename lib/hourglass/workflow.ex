@@ -345,7 +345,7 @@ defmodule Hourglass.Workflow do
   @doc """
   Per-activation workflow context.
 
-  Returns a `%Info{}` carrying the workflow's `run_id` + `task_queue`.
+  Returns a `%Info{}` carrying the workflow's `workflow_id`, `run_id` + `task_queue`.
   Reads from the evaluator state stamped on the process dict by
   `Hourglass.Workflow.Evaluator` before it runs the body. Raises if no
   evaluator is active on the calling process — `info/0` is only
@@ -358,7 +358,7 @@ defmodule Hourglass.Workflow do
         raise "Hourglass.Workflow.info/0 called outside a workflow evaluator"
 
       state ->
-        %Info{run_id: state.run_id, task_queue: state.task_queue}
+        %Info{workflow_id: state.workflow_id, run_id: state.run_id, task_queue: state.task_queue}
     end
   end
 

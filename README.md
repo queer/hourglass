@@ -67,7 +67,7 @@ end
 | `cancelled?/0` | Returns `true` if a cancellation request has been delivered |
 | `continue_as_new/1` | Emit `ContinueAsNewWorkflowExecution` — reset history and continue |
 | `fail/2,3` | Emit `FailWorkflowExecution` — end the run as genuinely, terminally failed |
-| `info/0` | Per-activation context (`run_id`, `task_queue`) |
+| `info/0` | Per-activation context (`workflow_id`, `run_id`, `task_queue`) |
 | `patched?/1` | Ask whether this execution's history records a patch — change a body without wedging in-flight runs |
 | `uuid/0` | Deterministic UUID from the SDK |
 | `random/1` | Deterministic random integer from the SDK |
@@ -507,6 +507,37 @@ returning `{:error, %Hourglass.Error{}}` on failure as the client's other calls 
 # Delete one, and everything in it; returns the name Temporal holds it under while removing it.
 {:ok, _deleted_as} = Hourglass.Client.delete_namespace(client, "orders-2")
 ```
+
+## Managing schedules
+
+`Hourglass.Client` creates, describes and deletes Temporal schedules, each starting a workflow at the
+times its cron strings name:
+
+```elixir
+{:ok, client} = Hourglass.Client.connect()
+
+# Create one; one that exists already is an error, reason :schedule_exists.
+:ok =
+  Hourglass.Client.create_schedule(client, "verify-hourly", MyApp.Workflows.Verify, %{},
+    cron: "@hourly",
+    task_queue: "my-queue",
+    overlap: :skip
+  )
+
+# Or make one exist, leaving an existing one exactly as it is.
+:ok = Hourglass.Client.ensure_schedule(client, "verify-hourly", MyApp.Workflows.Verify, %{}, cron: "@hourly")
+
+# Describe it: %{schedule_id: ..., workflow_type: ..., workflow_id: ..., task_queue: ..., overlap: :skip, paused: false}.
+{:ok, schedule} = Hourglass.Client.describe_schedule(client, "verify-hourly")
+
+# Delete it; the workflows it started run on.
+:ok = Hourglass.Client.delete_schedule(client, "verify-hourly")
+```
+
+`:overlap` says what a start does while the workflow the schedule last started is still open:
+`:skip` (the default), `:buffer_one`, `:buffer_all`, `:cancel_other`, `:terminate_other` or
+`:allow_all`. Each started workflow takes `:workflow_id` (default: the schedule id) with the start time
+appended by Temporal.
 
 ## Telemetry
 
