@@ -6,10 +6,19 @@ defmodule Hourglass.CodecTest.FakeCodec do
   def dump(v), do: {:dumped, v}
 end
 
+defmodule Hourglass.CodecTest.FailingCodec do
+  @behaviour Hourglass.Codec
+  @impl Hourglass.Codec
+  def cast(_raw), do: {:error, %{field: :name, type: __MODULE__}}
+  @impl Hourglass.Codec
+  def dump(v), do: v
+end
+
 defmodule Hourglass.CodecTest do
   use ExUnit.Case, async: true
 
   alias Hourglass.Codec
+  alias Hourglass.CodecTest.FailingCodec
 
   describe "scalar cast/2" do
     test ":string accepts a binary" do
@@ -71,8 +80,24 @@ defmodule Hourglass.CodecTest do
       assert Codec.cast!(:integer, "5") == 5
     end
 
-    test "raises ArgumentError on failure" do
-      assert_raise ArgumentError, fn -> Codec.cast!(:integer, "x") end
+    test "raises CastError carrying the scalar type and the reason from cast/2" do
+      error = assert_raise Codec.CastError, fn -> Codec.cast!(:integer, "x") end
+      assert error.type == :integer
+      assert error.reason == {:invalid, :integer, "x"}
+      assert {:error, error.reason} == Codec.cast(:integer, "x")
+    end
+
+    test "carries a module type and an arbitrary reason term exactly as cast/2 returned it" do
+      error = assert_raise Codec.CastError, fn -> Codec.cast!(FailingCodec, %{}) end
+      assert error.type == FailingCodec
+      assert error.reason == %{field: :name, type: FailingCodec}
+    end
+
+    test "message names the type and the reason" do
+      error = assert_raise Codec.CastError, fn -> Codec.cast!(:integer, "x") end
+
+      assert Exception.message(error) ==
+               ~s(Hourglass.Codec.cast!/2 failed for :integer: {:invalid, :integer, "x"})
     end
   end
 

@@ -169,7 +169,8 @@ defmodule Hourglass do
     * `:timeout` — milliseconds (default `30_000`). The polling budget.
     * `:poll_interval` — milliseconds between status polls (default `100`).
     * `:as` — optional type. When provided, casts the raw result via
-      `Hourglass.Codec.cast!(type, raw)` before returning.
+      `Hourglass.Codec.cast!(type, raw)` before returning (raises
+      `Hourglass.Codec.CastError` if the result does not cast).
 
   ## Return
 

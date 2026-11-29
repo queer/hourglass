@@ -53,6 +53,8 @@ end
 
 `input` and `output` are each a `Hourglass.Schema` module or a scalar atom (`:map`, `:string`, …). Both default to `:map`. An optional `signals:` map declares typed signal schemas — `signals: %{reply: MyApp.Reply}`.
 
+When a payload does not cast against its declared type (an activity's result inside workflow code, an activity's input, a workflow's input or signal), the SDK raises `Hourglass.Codec.CastError` with `:type` and `:reason` fields — the reason is exactly what your schema's `cast/1` returned in `{:error, reason}`. Workflow code can `rescue e in Hourglass.Codec.CastError` and read `e.reason`. It is not an `ArgumentError`.
+
 `use Hourglass.Workflow` imports:
 
 | Function | Purpose |

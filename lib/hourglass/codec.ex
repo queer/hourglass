@@ -10,13 +10,25 @@ defmodule Hourglass.Codec do
   validated value; `dump/2` turns a value into a JSON-encodable term. These
   are the functions the workflow/activity entry wrappers call at the wire
   boundary.
+
+  `cast!/2` is the raising form; it raises `Hourglass.Codec.CastError`, which
+  carries the type and the reason as fields. The SDK calls it on an activity's
+  result inside workflow code (so workflow code can rescue `CastError`), on an
+  activity's input in the activity runner (the attempt fails), and on a
+  workflow's input and signals.
   """
 
   @type scalar :: :string | :integer | :float | :boolean | :map | :any
   @type type :: module() | scalar()
 
-  @doc "Cast a JSON-decoded term into a validated value, or an error."
-  @callback cast(term()) :: {:ok, term()} | {:error, Ecto.Changeset.t()}
+  @doc """
+  Cast a JSON-decoded term into a validated value, or an error.
+
+  The error reason may be any term (an `Ecto.Changeset`, a struct of your own
+  describing the bad field, …); `cast!/2` hands it back unchanged in
+  `Hourglass.Codec.CastError`.
+  """
+  @callback cast(term()) :: {:ok, term()} | {:error, term()}
 
   @doc "Serialize a value to a JSON-encodable term."
   @callback dump(term()) :: term()
@@ -28,7 +40,13 @@ defmodule Hourglass.Codec do
   def cast(type, raw) when type in @scalars, do: cast_scalar(type, raw)
   def cast(module, raw) when is_atom(module), do: module.cast(raw)
 
-  @doc "Like `cast/2` but returns the value or raises on error."
+  @doc """
+  Like `cast/2` but returns the value or raises on error.
+
+  Raises `Hourglass.Codec.CastError` when `cast/2` returns `{:error, reason}`;
+  the exception's `:type` is `type` and its `:reason` is `reason`, unchanged.
+  It is not an `ArgumentError`.
+  """
   @spec cast!(type(), term()) :: term()
   def cast!(type, raw) do
     case cast(type, raw) do
@@ -36,8 +54,7 @@ defmodule Hourglass.Codec do
         value
 
       {:error, reason} ->
-        raise ArgumentError,
-              "Hourglass.Codec.cast!/2 failed for #{inspect(type)}: #{inspect(reason)}"
+        raise Hourglass.Codec.CastError, type: type, reason: reason
     end
   end
 

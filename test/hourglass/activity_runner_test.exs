@@ -112,6 +112,13 @@ defmodule Hourglass.ActivityRunnerTest do
     def execute(%{"value" => v}), do: %Hourglass.ActivityRunnerTest.OutputSchema{value: v}
   end
 
+  defmodule IntInputActivity do
+    use Hourglass.Activity, input: :integer, output: :map
+
+    @impl Hourglass.Activity.Behaviour
+    def execute(n), do: %{"n" => n}
+  end
+
   # Build an activity_type string in the new wire format —
   # Atom.to_string(module), e.g. "Elixir.My.Activity".
   defp activity_type(mod), do: Atom.to_string(mod)
@@ -191,6 +198,15 @@ defmodule Hourglass.ActivityRunnerTest do
 
     assert {:completed, %{result: payload}} = completion.result.status
     assert Jason.decode!(payload.data) == %{"nonce" => "n1"}
+  end
+
+  test "input that does not cast fails the attempt with a CastError failure" do
+    completion = run_and_capture(task_for(IntInputActivity, "abc"))
+
+    {failure, info} = failure_info(completion)
+    assert info.type == "CastError"
+    assert failure.message =~ "Hourglass.Codec.cast!/2 failed for :integer"
+    assert failure.message =~ ~s({:invalid, :integer, "abc"})
   end
 
   test "activity with schema output type: struct result is dumped to json/plain map" do

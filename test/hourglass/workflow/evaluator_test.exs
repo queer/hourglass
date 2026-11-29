@@ -51,6 +51,12 @@ defmodule Hourglass.Workflow.EvaluatorTest do
     def __activity_retry_policy__, do: []
   end
 
+  defmodule IntOutAct do
+    def __activity_input_type__, do: :map
+    def __activity_output_type__, do: :integer
+    def __activity_retry_policy__, do: []
+  end
+
   # -------------------------------------------------------------------------
   # Fixture workflows
   # -------------------------------------------------------------------------
@@ -132,6 +138,26 @@ defmodule Hourglass.Workflow.EvaluatorTest do
         {:error, reason} -> {:error, {:activity_failed, reason}}
       end
     end
+  end
+
+  # Rescues Hourglass.Codec.CastError by module and reads the typed reason.
+  defmodule RescuesCastError do
+    use Hourglass.Workflow
+
+    @impl Hourglass.Workflow.Behaviour
+    def run(_input) do
+      execute_activity(IntOutAct, %{})
+    rescue
+      e in Hourglass.Codec.CastError -> {:bad_output, e.type, e.reason}
+    end
+  end
+
+  # Does not rescue: an activity result that does not cast parks the task.
+  defmodule UnrescuedCastError do
+    use Hourglass.Workflow
+
+    @impl Hourglass.Workflow.Behaviour
+    def run(_input), do: execute_activity(IntOutAct, %{})
   end
 
   # New fixture: uses execute_activity!/2 — raises on failure
@@ -858,6 +884,32 @@ defmodule Hourglass.Workflow.EvaluatorTest do
     # parked, not terminal
     refute match?({:completed, _}, s2.result)
     refute match?({:failed, _}, s2.result)
+  end
+
+  test "workflow code can rescue Hourglass.Codec.CastError from a result that does not cast" do
+    state0 = fresh_state("r-cast-rescue-1")
+    {:ok, _c1, s1} = Evaluator.evaluate(RescuesCastError, activation([init_job(nil)]), state0)
+
+    {:ok, c2, s2} =
+      Evaluator.evaluate(RescuesCastError, activation([resolve_job(1, "abc")]), s1)
+
+    assert [%WorkflowCommand{variant: {:complete_workflow_execution, _cwe}}] = commands_of(c2)
+
+    assert {:completed, {:bad_output, :integer, {:invalid, :integer, "abc"}}} = s2.result
+  end
+
+  test "an unrescued CastError parks the workflow as a workflow-task failure" do
+    state0 = fresh_state("r-cast-park-1")
+    {:ok, _c1, s1} = Evaluator.evaluate(UnrescuedCastError, activation([init_job(nil)]), state0)
+
+    {:ok, c2, s2} =
+      Evaluator.evaluate(UnrescuedCastError, activation([resolve_job(1, "abc")]), s1)
+
+    assert {:failed, %Failure{failure: %Temporal.Api.Failure.V1.Failure{message: msg}}} =
+             c2.status
+
+    assert msg =~ "CastError"
+    refute match?({:completed, _}, s2.result)
   end
 
   test "scheduled ScheduleActivity command activity_type is module name only, no function suffix" do
