@@ -33,11 +33,10 @@ defmodule Hourglass.Schema do
       @behaviour Hourglass.Codec
       @primary_key false
       @before_compile Hourglass.Schema
-    end
-  end
 
-  defmacro __before_compile__(_env) do
-    quote do
+      # Defined here, ahead of the schema body, so an override in the using
+      # module replaces this default outright. Defined in `__before_compile__`
+      # it would land after the override as a second, unreachable clause.
       @doc """
       Default all-fields changeset. Override to add validations; call
       `Ecto.Changeset.cast/3` + `cast_embed/2` (or
@@ -46,7 +45,11 @@ defmodule Hourglass.Schema do
       def changeset(struct, params), do: Hourglass.Schema.__default_changeset__(struct, params)
 
       defoverridable changeset: 2
+    end
+  end
 
+  defmacro __before_compile__(_env) do
+    quote do
       @impl Hourglass.Codec
       def cast(params), do: Hourglass.Schema.__default_cast__(__MODULE__, params)
 

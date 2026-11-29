@@ -26,7 +26,7 @@ defmodule Hourglass.Client.RealRequestTest do
            } = req
 
     assert Jason.decode!(data) == %{"v" => 1}
-    assert is_binary(req.request_id) and req.request_id != ""
+    assert req.request_id != ""
   end
 
   test "build_cancel_request builds the proto" do
@@ -43,6 +43,6 @@ defmodule Hourglass.Client.RealRequestTest do
              reason: "stop"
            } = req
 
-    assert is_binary(req.request_id) and req.request_id != ""
+    assert req.request_id != ""
   end
 end

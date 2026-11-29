@@ -242,8 +242,10 @@ defmodule Hourglass.Workflow.EvaluatorTest do
     # :oops is not a binary — fail/2's guard clause rejects it, raising
     # FunctionClauseError, which run_body/2's generic :error clause parks
     # exactly like any other workflow-body bug. It must NOT reach
-    # build_fail_command/1 with a malformed shape.
-    def run(_input), do: fail(:oops, "message")
+    # build_fail_command/1 with a malformed shape. Called through apply/3 so
+    # the type checker does not reject, at compile time, the very call the
+    # test exists to run.
+    def run(_input), do: apply(Hourglass.Workflow, :fail, [:oops, "message"])
   end
 
   defmodule IOSchema do
