@@ -61,9 +61,7 @@ defmodule Hourglass.TestSupport.FreezableProxy do
     do: {:noreply, %{state | accepted: state.accepted + 1, open: sockets ++ state.open}}
 
   defp temporal_port do
-    :hourglass
-    |> Application.get_env(Hourglass.Client, [])
-    |> Keyword.get(:target_url, "http://localhost:7233")
+    Hourglass.Client.default_target_url()
     |> URI.parse()
     |> Map.fetch!(:port)
   end

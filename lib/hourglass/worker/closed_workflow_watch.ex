@@ -14,6 +14,11 @@ defmodule Hourglass.Worker.ClosedWorkflowWatch do
   # that opts in (`use Hourglass.Activity, ends_on_cancel_request: true`), once
   # a cancel is requested of it.
   #
+  # Seeing a cancel request needs Temporal server 1.27.1+, which returns
+  # `workflow_extended_info.cancel_requested` (`ClosedRuns.state/1`); on an
+  # older server the field is absent, the request goes unseen, and an opted-in
+  # activity ends only when its run closes.
+  #
   # Every quarter of the bound, one check asks Temporal about each run that has
   # an activity running on the queue (`Hourglass.Worker.ClosedRuns`); a check
   # still waiting for its answer when the next is due is left to finish, so

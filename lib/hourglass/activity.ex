@@ -83,6 +83,14 @@ defmodule Hourglass.Activity do
       closed-workflow bound later is killed. If its run closes
       meanwhile, it is told `:workflow_closed` from then on.
 
+  Learning that a cancel was *requested* needs Temporal server 1.27.1 or
+  later (1.27.0 is not to be used on SQL persistence): the Worker reads
+  it from `workflow_extended_info.cancel_requested` in the server's
+  `DescribeWorkflowExecution` answer, which older servers do not
+  return. On such a server a requested cancel is not seen at all, and
+  the activity is ended only once its run closes, as an activity that
+  has not opted in is.
+
   Either way, a workflow still running sees the activity fail, not
   retryably, with type `"WorkflowCancelRequested"`: Temporal refuses a
   cancellation of an activity whose cancel the workflow did not request,

@@ -19,7 +19,7 @@ defmodule Hourglass.ClientBridgeTest do
 
     config_bin =
       Protobuf.encode(%Hourglass.Proto.ClientConfig{
-        target_url: "http://localhost:7233",
+        target_url: Hourglass.Client.default_target_url(),
         namespace: "default"
       })
 

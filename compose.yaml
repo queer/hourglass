@@ -15,6 +15,11 @@
 #         mix test --include temporal --include integration
 #
 # Images are pinned for reproducibility; bump deliberately.
+# The auto-setup pin (1.27.1) is a floor, not a preference: the closed-run
+# watch learns of a cancel REQUEST from DescribeWorkflowExecution's
+# workflow_extended_info.cancel_requested, which servers return from 1.27 on
+# (1.27.0 carries it but is not to be used on SQL persistence; 1.27.1 is the
+# first for Postgres). Older servers leave it out.
 
 name: hourglass
 
@@ -34,7 +39,7 @@ services:
       retries: 10
 
   temporal:
-    image: docker.io/temporalio/auto-setup:1.25.2
+    image: docker.io/temporalio/auto-setup:1.27.1
     container_name: hourglass-temporal
     depends_on:
       postgres:
@@ -63,7 +68,7 @@ services:
   # One-shot: register the `hourglass-test` namespace the integration suite
   # uses (config/test.exs). Idempotent — exits 0 if it already exists.
   temporal-namespace:
-    image: docker.io/temporalio/auto-setup:1.25.2
+    image: docker.io/temporalio/auto-setup:1.27.1
     container_name: hourglass-temporal-namespace
     restart: "no"
     depends_on:

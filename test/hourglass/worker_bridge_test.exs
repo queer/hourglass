@@ -22,7 +22,7 @@ defmodule Hourglass.WorkerBridgeTest do
         namespace: "default",
         task_queue: queue,
         max_cached_workflows: 5,
-        client_target_url: "http://localhost:7233"
+        client_target_url: Hourglass.Client.default_target_url()
       })
 
     {:ok, worker} = Patience.retry(fn -> Bridge.worker_new(runtime, config_bin) end)

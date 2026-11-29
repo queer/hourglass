@@ -41,6 +41,12 @@ defmodule Hourglass.Worker do
   events `[:hourglass, :activity, :workflow_cancel_requested]` and
   `[..., :stopped]`).
 
+  Learning of a cancel *request* needs Temporal server 1.27.1 or later
+  (the Worker reads `workflow_extended_info.cancel_requested` from
+  `DescribeWorkflowExecution`). On an older server the field is absent,
+  a requested cancel is not seen, and an opted-in activity is ended
+  only when its run closes.
+
   Before an activity starts, its executor asks Temporal about its run,
   through the Worker's client: an activity whose run has closed is
   never started, and is reported cancelled

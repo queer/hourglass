@@ -636,6 +636,14 @@ mix test.integration
 podman compose down         # add -v to also wipe the database volume
 ```
 
+The cluster must be Temporal server 1.27.1 or later (`compose.yaml` pins
+1.27.1). Learning that a cancel was *requested* of a workflow run (activities
+declared `ends_on_cancel_request: true`) reads
+`workflow_extended_info.cancel_requested` from `DescribeWorkflowExecution`,
+which older servers do not return: on one, a requested cancel goes unseen until
+the run closes, and the tests of cancel requests fail while the tests of closed
+runs pass. (1.27.0 has the field but is not to be used on SQL persistence.)
+
 The frontend binds the SDK default `localhost:7233`. To run the cluster on a
 different host port (e.g. alongside another local Temporal), set
 `HOURGLASS_TEMPORAL_PORT` for compose and point the tests at it with
