@@ -200,13 +200,196 @@ defmodule Hourglass.ActivityRunnerTest do
     assert Jason.decode!(payload.data) == %{"nonce" => "n1"}
   end
 
-  test "input that does not cast fails the attempt with a CastError failure" do
-    completion = run_and_capture(task_for(IntInputActivity, "abc"))
+  # A host type whose cast/1 returns a typed error of its own, as an app with
+  # its own wire-error struct would (Hourglass.Test.WireError, in test/support:
+  # a `@derive Jason.Encoder` must compile before the protocol is consolidated).
+  defmodule TypedInput do
+    @behaviour Hourglass.Codec
 
-    {failure, info} = failure_info(completion)
+    @impl Hourglass.Codec
+    def cast(%{"ok" => true}), do: {:ok, %{ok: true}}
+
+    def cast(_raw) do
+      {:error,
+       %Hourglass.Test.WireError{
+         type: "Elixir.TypedInput",
+         path: ["ok"],
+         problem: "required"
+       }}
+    end
+
+    @impl Hourglass.Codec
+    def dump(value), do: value
+  end
+
+  # Its reason is a bare struct with no Jason.Encoder implementation.
+  defmodule OpaqueReason do
+    defstruct [:field]
+  end
+
+  defmodule OpaqueInput do
+    @behaviour Hourglass.Codec
+
+    @impl Hourglass.Codec
+    def cast(_raw),
+      do: {:error, %Hourglass.ActivityRunnerTest.OpaqueReason{field: :ok}}
+
+    @impl Hourglass.Codec
+    def dump(value), do: value
+  end
+
+  # Reasons Jason.encode/1 raises on rather than returning an error.
+  defmodule RaisingReasonInput do
+    @behaviour Hourglass.Codec
+
+    @impl Hourglass.Codec
+    def cast(%{"which" => "improper_list"}), do: {:error, [1 | 2]}
+    def cast(%{"which" => "tuple_key"}), do: {:error, %{{1, 2} => 3}}
+
+    @impl Hourglass.Codec
+    def dump(value), do: value
+  end
+
+  defmodule RaisingReasonActivity do
+    use Hourglass.Activity,
+      input: Hourglass.ActivityRunnerTest.RaisingReasonInput,
+      output: :map
+
+    @impl Hourglass.Activity.Behaviour
+    def execute(_input), do: %{}
+  end
+
+  # Would call an input cast failure retryable under a distinct type, so a
+  # test fails if the classifier is consulted for it.
+  defmodule RetryableCastClassifier do
+    @behaviour Hourglass.Activity.RetryClassifier
+
+    @impl Hourglass.Activity.RetryClassifier
+    def classify(error, _context) do
+      {:retryable, %{type: "ViaClassifier", message: inspect(error), details: nil}}
+    end
+  end
+
+  defmodule TypedInputActivity do
+    use Hourglass.Activity, input: Hourglass.ActivityRunnerTest.TypedInput, output: :map
+
+    @impl Hourglass.Activity.Behaviour
+    def execute(_input), do: %{}
+  end
+
+  defmodule OpaqueInputActivity do
+    use Hourglass.Activity, input: Hourglass.ActivityRunnerTest.OpaqueInput, output: :map
+
+    @impl Hourglass.Activity.Behaviour
+    def execute(_input), do: %{}
+  end
+
+  # An activity body that itself calls cast!/2 — its CastError is the body's
+  # failure and goes through the classifier like any other exception.
+  defmodule CastingBodyActivity do
+    use Hourglass.Activity, input: :map, output: :map
+
+    @impl Hourglass.Activity.Behaviour
+    def execute(_input), do: Hourglass.Codec.cast!(:integer, "abc")
+  end
+
+  describe "input that does not cast" do
+    test "fails with a non-retryable CastError failure carrying the message" do
+      completion = run_and_capture(task_for(IntInputActivity, "abc"))
+
+      {failure, info} = failure_info(completion)
+      assert info.type == "CastError"
+      assert failure.source == "CastError"
+      assert info.non_retryable == true
+      assert failure.message =~ "Hourglass.Codec.cast!/2 failed for :integer"
+      assert failure.message =~ ~s({:invalid, :integer, "abc"})
+    end
+
+    test "does not go through the host's retry classifier" do
+      put_classifier(RetryableCastClassifier)
+
+      completion = run_and_capture(task_for(IntInputActivity, "abc"))
+
+      {failure, info} = failure_info(completion)
+      assert info.type == "CastError"
+      assert info.non_retryable == true
+      assert failure.message =~ "Hourglass.Codec.cast!/2 failed"
+    end
+
+    test "emits [:hourglass, :activity, :failure] as non-retryable, and no :exception event" do
+      :telemetry_test.attach_event_handlers(self(), [
+        [:hourglass, :activity, :failure],
+        [:hourglass, :activity, :exception]
+      ])
+
+      run_and_capture(task_for(IntInputActivity, "abc"))
+
+      assert_received {[:hourglass, :activity, :failure], _ref, %{count: 1}, metadata}
+      assert metadata.activity_type == activity_type(IntInputActivity)
+      assert metadata.classification == :non_retryable
+      assert metadata.type == "CastError"
+      assert metadata.source == :input_cast
+      refute_received {[:hourglass, :activity, :exception], _ref, _measurements, _metadata}
+    end
+
+    for which <- ["improper_list", "tuple_key"] do
+      test "a reason Jason raises on (#{which}) still yields the CastError failure" do
+        completion =
+          run_and_capture(task_for(RaisingReasonActivity, %{"which" => unquote(which)}))
+
+        {failure, info} = failure_info(completion)
+        assert info.type == "CastError"
+        assert info.non_retryable == true
+        assert %{"reason" => reason} = Hourglass.Failure.details(failure)
+        assert is_binary(reason)
+      end
+    end
+
+    test "details carry the type and the host's reason" do
+      completion = run_and_capture(task_for(TypedInputActivity, %{}))
+
+      {failure, _info} = failure_info(completion)
+
+      assert Hourglass.Failure.details(failure) == %{
+               "type" => "Elixir.Hourglass.ActivityRunnerTest.TypedInput",
+               "reason" => %{
+                 "type" => "Elixir.TypedInput",
+                 "path" => ["ok"],
+                 "problem" => "required"
+               }
+             }
+    end
+
+    test "a scalar type's reason, which is not JSON, is carried as its inspect text" do
+      completion = run_and_capture(task_for(IntInputActivity, "abc"))
+
+      {failure, _info} = failure_info(completion)
+
+      assert Hourglass.Failure.details(failure) == %{
+               "type" => "integer",
+               "reason" => ~s({:invalid, :integer, "abc"})
+             }
+    end
+
+    test "a reason that cannot be JSON-encoded still yields a well-formed failure" do
+      completion = run_and_capture(task_for(OpaqueInputActivity, %{}))
+
+      {failure, info} = failure_info(completion)
+      assert info.type == "CastError"
+      assert info.non_retryable == true
+
+      assert %{"reason" => reason} = Hourglass.Failure.details(failure)
+      assert reason =~ "OpaqueReason"
+    end
+  end
+
+  test "a CastError raised by the activity body is still classified like any exception" do
+    completion = run_and_capture(task_for(CastingBodyActivity, %{}))
+
+    {_failure, info} = failure_info(completion)
     assert info.type == "CastError"
-    assert failure.message =~ "Hourglass.Codec.cast!/2 failed for :integer"
-    assert failure.message =~ ~s({:invalid, :integer, "abc"})
+    assert info.non_retryable == false
+    assert info.details == nil
   end
 
   test "activity with schema output type: struct result is dumped to json/plain map" do

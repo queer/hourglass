@@ -13,9 +13,10 @@ defmodule Hourglass.Codec do
 
   `cast!/2` is the raising form; it raises `Hourglass.Codec.CastError`, which
   carries the type and the reason as fields. The SDK calls it on an activity's
-  result inside workflow code (so workflow code can rescue `CastError`), on an
-  activity's input in the activity runner (the attempt fails), and on a
-  workflow's input and signals.
+  result inside workflow code (so workflow code can rescue `CastError`), and on a
+  workflow's input and signals. An activity's input is cast in the activity
+  runner with `cast/2`: a failure there fails the attempt, non-retryably, with
+  the type and reason as details (`Hourglass.Codec.CastError`).
   """
 
   @type scalar :: :string | :integer | :float | :boolean | :map | :any

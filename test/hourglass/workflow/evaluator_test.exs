@@ -152,6 +152,17 @@ defmodule Hourglass.Workflow.EvaluatorTest do
     end
   end
 
+  # Reads the structured details of an activity failure off the failure it gets.
+  defmodule ReadsFailureDetails do
+    use Hourglass.Workflow
+
+    @impl Hourglass.Workflow.Behaviour
+    def run(_input) do
+      {:error, %Temporal.Api.Failure.V1.Failure{} = failure} = execute_activity(MyAct, %{})
+      {:ok, {:refused, Hourglass.Failure.details(failure)}}
+    end
+  end
+
   # Does not rescue: an activity result that does not cast parks the task.
   defmodule UnrescuedCastError do
     use Hourglass.Workflow
@@ -898,6 +909,44 @@ defmodule Hourglass.Workflow.EvaluatorTest do
     assert [%WorkflowCommand{variant: {:complete_workflow_execution, _cwe}}] = commands_of(c2)
 
     assert {:completed, {:bad_output, :integer, {:invalid, :integer, "abc"}}} = s2.result
+  end
+
+  test "workflow code reads the details of an activity failure with Hourglass.Failure.details/1" do
+    state0 = fresh_state("r-details-1")
+    {:ok, _c1, s1} = Evaluator.evaluate(ReadsFailureDetails, activation([init_job(nil)]), state0)
+
+    # Core delivers a failed activity wrapped: its own ActivityFailureInfo
+    # failure, with the worker's application failure as the cause.
+    failure = %Temporal.Api.Failure.V1.Failure{
+      message: "Activity task failed",
+      failure_info:
+        {:activity_failure_info, %Temporal.Api.Failure.V1.ActivityFailureInfo{activity_id: "1"}},
+      cause:
+        Hourglass.Failure.application_failure(%{
+          type: "CastError",
+          message: "did not cast",
+          details: %{"type" => "Elixir.Coffee.Order", "reason" => %{"problem" => "required"}},
+          non_retryable: true
+        })
+    }
+
+    resolution = %Coresdk.ActivityResult.ActivityResolution{
+      status: {:failed, %Coresdk.ActivityResult.Failure{failure: failure}}
+    }
+
+    job = %{
+      variant:
+        {:resolve_activity,
+         %Coresdk.WorkflowActivation.ResolveActivity{seq: 1, result: resolution}}
+    }
+
+    {:ok, _c2, s2} = Evaluator.evaluate(ReadsFailureDetails, activation([job]), s1)
+
+    assert {:completed,
+            {:ok,
+             {:refused,
+              %{"type" => "Elixir.Coffee.Order", "reason" => %{"problem" => "required"}}}}} =
+             s2.result
   end
 
   test "an unrescued CastError parks the workflow as a workflow-task failure" do

@@ -53,6 +53,57 @@ defmodule Hourglass.Failure do
     }
   end
 
+  @doc """
+  The `details` of the application failure inside `failure`, decoded.
+
+  Core delivers a failed activity to workflow code wrapped: the
+  `{:error, failure}` of `execute_activity/2,3` is a failure of Core's own
+  (`message: "Activity task failed"`, an `ActivityFailureInfo`) whose `cause`
+  is the application failure the worker reported, with its `type`,
+  `non_retryable` and `details`. This function walks `failure` and its
+  `cause` chain and decodes the details of the first
+  `ApplicationFailureInfo` it meets. It returns:
+
+    * the decoded term, a string-keyed map when the failure was built here,
+      when that failure's details are a json/plain payload;
+    * `nil` when there is no application failure in the chain, it has no
+      details, they are in another encoding, or they are not valid JSON.
+
+  `execute_activity/2,3` can also return `{:error, {:cancelled, failure}}`,
+  `{:error, :backoff}` and `{:error, :no_result}`; match the failure itself:
+
+      case execute_activity(MyApp.Charge, input) do
+        {:ok, value} ->
+          value
+
+        {:error, %Temporal.Api.Failure.V1.Failure{} = failure} ->
+          Hourglass.Failure.details(failure)
+          #=> %{"type" => "Elixir.MyApp.Charge.Input", "reason" => %{...}}
+
+        {:error, other} ->
+          other
+      end
+  """
+  @spec details(Failure.t()) :: term() | nil
+  def details(%Failure{
+        failure_info: {:application_failure_info, %ApplicationFailureInfo{} = info}
+      }),
+      do: decode_details(info.details)
+
+  def details(%Failure{cause: %Failure{} = cause}), do: details(cause)
+  def details(%Failure{}), do: nil
+
+  defp decode_details(%Payloads{
+         payloads: [%Payload{metadata: %{"encoding" => "json/plain"}, data: data} | _rest]
+       }) do
+    case Jason.decode(data) do
+      {:ok, details} -> details
+      {:error, _error} -> nil
+    end
+  end
+
+  defp decode_details(_other), do: nil
+
   # `details` is `ApplicationFailureInfo.details :: Payloads`. A non-nil
   # details map is encoded as a single json/plain Payload so downstream
   # consumers (history inspectors, replay tooling) can decode it. Nil → no

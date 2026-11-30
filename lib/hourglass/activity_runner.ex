@@ -35,6 +35,18 @@ defmodule Hourglass.ActivityRunner do
   `Failure.application_failure_info.non_retryable: true` is what tells
   Temporal Server to stop retrying.
 
+  ## Input that does not cast
+
+  An activity's input is cast against the activity's declared input type
+  before `execute/1` runs. When it does not cast, the body never runs and the
+  attempt fails on its own terms, not through the classifier: a failure of
+  type `"CastError"`, `non_retryable: true` (the same payload would fail the
+  same way on every retry), with `Hourglass.Codec.CastError`'s message. Its
+  `details` are `%{"type" => ..., "reason" => ...}`; see
+  `Hourglass.Codec.CastError`, "In an activity failure". A `CastError` the
+  activity body raises itself is an ordinary exception and is classified like
+  any other.
+
   ## Contract violation
 
   An activity's `handle/2` must return `{:ok, term()} | {:error, term()}`.
@@ -190,6 +202,47 @@ defmodule Hourglass.ActivityRunner do
      }}
   end
 
+  # The input did not cast, so the activity body never ran and the same
+  # payload fails the same way on every attempt: non-retryable, and not the
+  # classifier's to decide. The message is the one `CastError` raises with;
+  # the details carry the type and the reason as data
+  # (`Hourglass.Codec.CastError`, "In an activity failure").
+  defp failed_from_input_cast(activity_task, type, reason) do
+    # A host watching failures sees this one as the non-retryable failure it
+    # is. `[:hourglass, :activity, :exception]` is not emitted: that event is
+    # for an exception raised in activity dispatch, and none was raised.
+    emit_telemetry_for_exception(
+      activity_task,
+      :non_retryable,
+      %{type: "CastError"},
+      :input_cast
+    )
+
+    error = %Hourglass.Codec.CastError{type: type, reason: reason}
+
+    {:failed,
+     %{
+       type: "CastError",
+       message: Exception.message(error),
+       details: %{"type" => Atom.to_string(type), "reason" => json_or_inspect(reason)},
+       non_retryable: true
+     }}
+  end
+
+  # The reason is whatever the host's type returned. It travels as JSON only
+  # when the host made it encodable (an implemented `Jason.Encoder`);
+  # otherwise as its `inspect/1` text. `Jason.encode/1` raises, not only
+  # returns an error, on some terms (an improper list, a map with a tuple
+  # key), and building this failure must not raise.
+  defp json_or_inspect(reason) do
+    case Jason.encode(reason) do
+      {:ok, _json} -> reason
+      {:error, _error} -> inspect(reason)
+    end
+  rescue
+    _error -> inspect(reason)
+  end
+
   # `kind` ∈ :throw | :exit | :error. These are not exception structs so the
   # classifier has no clause for them; they're always treated as non-retryable
   # (a process can't recover from a throw/exit it didn't expect, and a retry
@@ -256,8 +309,12 @@ defmodule Hourglass.ActivityRunner do
     try do
       case find_activity_module(start.activity_type) do
         {:ok, module} ->
-          input = Hourglass.Codec.cast!(module.__activity_input_type__(), raw)
-          classify_activity_result(module, input)
+          input_type = module.__activity_input_type__()
+
+          case Hourglass.Codec.cast(input_type, raw) do
+            {:ok, input} -> classify_activity_result(module, input)
+            {:error, reason} -> failed_from_input_cast(activity_task, input_type, reason)
+          end
 
         :error ->
           {:failed,
@@ -476,7 +533,7 @@ defmodule Hourglass.ActivityRunner do
     )
   end
 
-  defp emit_telemetry_for_exception(activity_task, classification, metadata) do
+  defp emit_telemetry_for_exception(activity_task, classification, metadata, source \\ :rescue) do
     activity_type =
       case activity_task do
         %{variant: {:start, %{activity_type: t}}} -> t
@@ -490,7 +547,7 @@ defmodule Hourglass.ActivityRunner do
         activity_type: activity_type,
         classification: classification,
         type: metadata.type,
-        source: :rescue
+        source: source
       }
     )
   end
