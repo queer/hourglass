@@ -31,6 +31,11 @@ defmodule Hourglass.Worker.WorkflowPollLoop do
       Exit `:normal` and let the inner Supervisor reap the loop.
     * `:active` → the holder recycled the bridge handle mid-flight
       (poll-caller DOWN). Sleep briefly + retry against the new handle.
+      The loop never spins indefinitely on a handle that only answers
+      `:shutdown`: a recycle is brief, a handle whose Core worker is dead
+      is permanent. One that has answered nothing else for `:stuck_after`
+      (`Hourglass.Worker.handle_stuck_after/0`, two minutes — well past a
+      recycle) is reported to the Worker as a `:tonic_error` is, below.
 
   If the call returns `{:error, :worker_not_registered}` the loop
   treats it as a transient retry condition (sleep + retry) —
@@ -38,9 +43,12 @@ defmodule Hourglass.Worker.WorkflowPollLoop do
   ago and `Worker.Supervisor.start_worker/1`'s register call hasn't
   completed yet.
 
-  Other bridge errors log + sleep + retry. The Supervisor's
-  `:transient` restart for this child means `:normal` exit is final
-  (no flapping during graceful shutdown).
+  A `:tonic_error` is a poll Core took as fatal: it has shut its worker
+  down, so this handle answers `:shutdown` from now on. The loop tells its
+  Worker (`Hourglass.Worker`, "Losing Temporal"), which registers a new
+  handle and replaces the loop. Other bridge errors log + sleep + retry.
+  The Supervisor's `:transient` restart for this child means `:normal`
+  exit is final (no flapping during graceful shutdown).
 
   ## Sticky-cache-miss recovery (do NOT crash the loop)
 
@@ -88,6 +96,7 @@ defmodule Hourglass.Worker.WorkflowPollLoop do
   alias Coresdk.WorkflowCompletion.WorkflowActivationCompletion
   alias Hourglass.Bridge
   alias Hourglass.BridgeHolder
+  alias Hourglass.Worker
   alias Hourglass.Worker.WorkflowStateCache
   alias Hourglass.Worker.WorkflowTypeResolver
   alias Hourglass.WorkflowEvaluator.DynamicSupervisor
@@ -97,7 +106,9 @@ defmodule Hourglass.Worker.WorkflowPollLoop do
   @typedoc "Options accepted by `start_link/1`."
   @type opts :: [
           task_queue: String.t(),
-          complete_fn: (String.t(), binary() -> :ok | {:error, term()})
+          complete_fn: (String.t(), binary() -> :ok | {:error, term()}),
+          holder: module(),
+          stuck_after: pos_integer()
         ]
 
   @doc """
@@ -136,40 +147,53 @@ defmodule Hourglass.Worker.WorkflowPollLoop do
     complete_fn =
       Keyword.get(opts, :complete_fn, &BridgeHolder.complete_workflow_activation/2)
 
-    loop(%{task_queue: task_queue, complete_fn: complete_fn})
+    loop(%{
+      task_queue: task_queue,
+      complete_fn: complete_fn,
+      holder: Keyword.get(opts, :holder, BridgeHolder),
+      stuck_after: Keyword.get(opts, :stuck_after, Worker.handle_stuck_after()),
+      shutdown_since: nil
+    })
   end
 
   defp loop(state) do
-    case BridgeHolder.poll_workflow_activation(state.task_queue) do
+    case state.holder.poll_workflow_activation(state.task_queue) do
       {:ok, bytes} ->
         dispatch(bytes, state)
-        loop(state)
+        loop(%{state | shutdown_since: nil})
 
       {:error, %Bridge.Error{kind: :shutdown}} ->
         # Recycle vs. shutdown disambiguation: an :active handle means the
         # :shutdown came from a recycle — sleep briefly + retry against the
         # new handle. A draining handle has finished its workflow work, and
         # a missing one is gone — exit either way.
-        case BridgeHolder.handle_state(state.task_queue) do
-          :active ->
-            Process.sleep(50)
-            loop(state)
-
-          _draining_or_none ->
-            :ok
+        case Worker.poll_shutdown(state) do
+          {:retry, state} -> loop(state)
+          :done -> :ok
         end
 
       {:error, :worker_not_registered} ->
         # Holder restart in flight: registration completes asynchronously.
         # Brief sleep + retry; we don't exit, the Worker is still alive.
-        Process.sleep(50)
-        loop(state)
+        retry_after(state, 50)
+
+      {:error, %Bridge.Error{kind: :tonic_error} = error} ->
+        # Core takes such a poll as fatal and shuts its worker down: this
+        # handle answers `:shutdown` from now on, and only its Worker, started
+        # again, can replace it (`Hourglass.Worker`, "Losing Temporal").
+        Worker.poll_failed(state.task_queue, error)
+        retry_after(state, 100)
 
       {:error, err} ->
         Logger.error("workflow poll loop error: #{inspect(err)}")
-        Process.sleep(100)
-        loop(state)
+        retry_after(state, 100)
     end
+  end
+
+  # A pause, then another poll: whatever came before was not a `:shutdown`.
+  defp retry_after(state, ms) do
+    Process.sleep(ms)
+    loop(%{state | shutdown_since: nil})
   end
 
   # Public (`@doc false`) only as the poll-loop test seam: feeds decoded

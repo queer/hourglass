@@ -145,6 +145,31 @@ defmodule Hourglass.Worker do
   :namespace_not_found}`), or a call Temporal refuses. A configuration
   Temporal will never accept is not retried.
 
+  ## Losing Temporal
+
+  Core treats a poll the server refuses (or that fails in some other way
+  Core does not retry) as fatal to the worker it came on: it shuts that
+  worker down, and every poll on its handle returns `:shutdown` from then
+  on. A Temporal that restarts under a polling Worker does this — coming
+  back up, it can refuse a poll in flight. A poll loop that gets such an
+  error (`{:error, %Hourglass.Bridge.Error{kind: :tonic_error}}`) tells its
+  Worker (`poll_failed/2`). The Worker logs that it lost Temporal, stops
+  serving as it would to stop (the graceful stop below, which reports what it
+  was running through the dead handle as failed by the shutdown), and
+  registers again as it does when it starts, after a second: trying again for
+  as long as Temporal is unreachable and saying so at each attempt (see
+  "Starting"), and logging that it is polling again once an attempt succeeds.
+  Nothing is restarted: the Worker process, and `inner_supervisor/1` (`nil`
+  meanwhile), are the ones it had.
+
+  A poll loop never spins indefinitely on a handle that only answers
+  `:shutdown`. A handle being recycled answers it briefly, and the holder
+  still calls it `:active`; one whose Core worker is dead answers it for good.
+  A loop that has seen nothing else for two minutes (`handle_stuck_after/0`)
+  tells its Worker the same way, whatever shut the handle down. That is well
+  past a recycle: `worker_new` makes Core connect and describe the namespace,
+  each given up on after 30 seconds, so a minute at the very worst.
+
   ## Graceful stop
 
   A Worker is stopped gracefully when its supervisor stops it — by
@@ -296,6 +321,59 @@ defmodule Hourglass.Worker do
   @first_retry 1_000
   @max_retry 30_000
 
+  # How long a poll loop lets a handle that answers nothing but `:shutdown`
+  # stand while its holder calls it `:active`, before telling the Worker (see
+  # "Losing Temporal"). A recycle replaces the handle in the time `worker_new`
+  # takes: Core connects and describes the namespace, each giving up after 30
+  # seconds, so a minute at the very worst. Twice that is past any recycle.
+  @handle_stuck_after 120_000
+
+  @doc false
+  @spec handle_stuck_after() :: pos_integer()
+  def handle_stuck_after, do: @handle_stuck_after
+
+  @doc false
+  # A poll loop's answer to a `:shutdown` from a poll: `:done` if its handle is
+  # draining or gone, else (the holder calls it `:active`: a recycle, we hope)
+  # a brief pause and `{:retry, state}` with the loop's note of how long the
+  # handle has answered nothing else. Past `:stuck_after` the Worker is told
+  # (see "Losing Temporal"), and the count starts again.
+  @spec poll_shutdown(%{
+          holder: module(),
+          task_queue: String.t(),
+          stuck_after: pos_integer(),
+          shutdown_since: integer() | nil
+        }) :: :done | {:retry, map()}
+  def poll_shutdown(%{holder: holder, task_queue: task_queue} = state) do
+    case holder.handle_state(task_queue) do
+      :active ->
+        Process.sleep(50)
+        {:retry, %{state | shutdown_since: shutdown_seen(state)}}
+
+      _draining_or_none ->
+        :done
+    end
+  end
+
+  defp shutdown_seen(%{shutdown_since: nil}), do: now()
+
+  defp shutdown_seen(%{shutdown_since: since} = state) do
+    if now() - since > state.stuck_after do
+      poll_failed(state.task_queue, %Bridge.Error{
+        kind: :shutdown,
+        detail:
+          "the poll answered only :shutdown for #{state.stuck_after} ms " <>
+            "on a handle its holder calls active"
+      })
+
+      now()
+    else
+      since
+    end
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+
   @type opts :: [
           task_queue: String.t(),
           namespace: String.t(),
@@ -353,6 +431,17 @@ defmodule Hourglass.Worker do
   @spec closed_workflow_bound(keyword()) :: pos_integer()
   defdelegate closed_workflow_bound(opts), to: ClosedWorkflowWatch, as: :bound
 
+  @doc false
+  # A poll loop's report that a poll on the Worker's handle failed fatally
+  # (see "Losing Temporal"). A cast, since the loop must not wait on a Worker
+  # that is busy stopping; a Worker that is gone has nothing to be told.
+  @spec poll_failed(String.t(), Bridge.Error.t()) :: :ok
+  def poll_failed(task_queue, %Bridge.Error{} = error) when is_binary(task_queue) do
+    task_queue
+    |> WorkerRegistry.via()
+    |> GenServer.cast({:poll_failed, error})
+  end
+
   @doc """
   Returns the inner Supervisor pid for `task_queue`, primarily for
   test introspection (e.g. `Supervisor.which_children/1`).
@@ -408,7 +497,9 @@ defmodule Hourglass.Worker do
       sup_pid: nil,
       watch_pid: nil,
       # Registration attempts that could not reach Temporal so far.
-      failed_attempts: 0
+      failed_attempts: 0,
+      # Whether it is registering again after Temporal was lost.
+      lost?: false
     }
 
     case register(state) do
@@ -421,6 +512,27 @@ defmodule Hourglass.Worker do
   def handle_call(:inner_supervisor, _from, %{sup_pid: sup_pid} = state) do
     {:reply, sup_pid, state}
   end
+
+  # A poll loop's poll failed fatally: Core has shut its worker down, and the
+  # handle will only ever answer `:shutdown`. Stop serving, and register again
+  # for a handle that works, after the pause a first failed registration gets:
+  # a Temporal that refuses every poll it is given would otherwise be
+  # registered with, and refused, as fast as the two can go. Both loops may
+  # report; a Worker not serving (`sup_pid` nil) has no loops to hear from.
+  @impl GenServer
+  def handle_cast({:poll_failed, error}, %{sup_pid: sup_pid} = state) when sup_pid != nil do
+    Logger.error(
+      "worker for task_queue=#{state.task_queue} lost Temporal: #{error.detail}; " <>
+        "registering with Temporal again"
+    )
+
+    terminate(:poll_failed, state)
+    discard_poll_failures()
+    Process.send_after(self(), :register, @first_retry)
+    {:noreply, %{state | sup_pid: nil, watch_pid: nil, failed_attempts: 0, lost?: true}}
+  end
+
+  def handle_cast({:poll_failed, _error}, state), do: {:noreply, state}
 
   # Another registration attempt, after one that could not reach Temporal.
   @impl GenServer
@@ -461,6 +573,16 @@ defmodule Hourglass.Worker do
   # ---------------------------------------------------------------------------
   # Internals
   # ---------------------------------------------------------------------------
+
+  # The loops are gone, so no report of the failure just handled is still to
+  # come: those already sent say nothing the Worker does not know.
+  defp discard_poll_failures do
+    receive do
+      {:"$gen_cast", {:poll_failed, _error}} -> discard_poll_failures()
+    after
+      0 -> :ok
+    end
+  end
 
   # Register with Temporal and start serving. Returns the state serving, or
   # waiting to try again after an attempt that could not reach Temporal (see
@@ -517,14 +639,8 @@ defmodule Hourglass.Worker do
     with {:ok, watch_pid} <-
            ClosedWorkflowWatch.start_link(state.task_queue, state.bound, state.opts),
          {:ok, sup_pid} <- start_inner_supervisor(state.task_queue) do
-      if state.failed_attempts > 0 do
-        Logger.info(
-          "worker for task_queue=#{state.task_queue} registered with Temporal after " <>
-            "#{state.failed_attempts} failed attempts"
-        )
-      end
-
-      %{state | watch_pid: watch_pid, sup_pid: sup_pid, failed_attempts: 0}
+      log_serving(state)
+      %{state | watch_pid: watch_pid, sup_pid: sup_pid, failed_attempts: 0, lost?: false}
     else
       {:error, _reason} = failed ->
         # Roll back the bridge allocation if the inner Supervisor or the
@@ -534,6 +650,22 @@ defmodule Hourglass.Worker do
         failed
     end
   end
+
+  defp log_serving(%{lost?: true} = state) do
+    Logger.info(
+      "worker for task_queue=#{state.task_queue} is polling again after losing Temporal " <>
+        "(#{state.failed_attempts} failed attempts to register)"
+    )
+  end
+
+  defp log_serving(%{failed_attempts: attempts} = state) when attempts > 0 do
+    Logger.info(
+      "worker for task_queue=#{state.task_queue} registered with Temporal after " <>
+        "#{attempts} failed attempts"
+    )
+  end
+
+  defp log_serving(_state), do: :ok
 
   defp start_inner_supervisor(task_queue) do
     children = [
